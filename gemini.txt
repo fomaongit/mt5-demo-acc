@@ -1,0 +1,157 @@
+Here is a direct technical breakdown of what is happening with MetaApi’s `mt5-demo-accounts` generation flow based on current MetaApi documentation and public SDK references, along with exact API calls, a stop-retrying playbook, and realistic alternatives for your prop-firm demo deliverable.
+
+---
+
+### A. Root Causes by Error Class (Confirmed vs. Probable)
+
+#### Class A — HTTP 404 `NotFoundError`: `"Matching available trading server ... on platform mt5 not found"`
+* **Confirmed by docs:** MetaApi’s `Create MT5 demo account` documentation explicitly states: *"Note: Not all brokers allow creating demo accounts this way. You can create a demo account for the broker which allows creating demo accounts via MT terminal."* It also notes that `:profileId` can be set to `default` *"in order to create an account based on provided MT server name only"*, and that `/known-mt-servers/:version/search` returns **known** trading servers (which are used when registering existing accounts/auto-detection), whereas demo account generation depends on whether the server/broker permits programmatic account opening.
+* **Confirmed by docs (`servers.dat` vs. generation):** Uploading `servers.dat` sets a provisioning profile's `status` to `"active"`, which makes the profile usable for provisioning/connecting MT5 accounts, **not** a guarantee that the broker’s demo-generation flow is enabled or exposed on the `trading-account-api` server pool.
+* **Probable (unconfirmed internal routing detail):** The internal `trading-account-api-v1` path `/users/current/platforms/mt5/apis/public/trading-servers/{serverName}/groups/{accountType}/demo-accounts` indicates that MetaApi maintains a set of broker/server/group entries capable of automated demo registration. When a server/group pair is absent or disabled for automated terminal-style demo registration on MetaApi’s backend, it fails the lookup with `404 NotFoundError` even though `ICMarketsSC-Demo` appears in `/known-mt-servers/5/search` and in docs examples.
+
+#### Class B — HTTP 500 `InternalError`: `"Failed to initialize the trading server for account generation"`
+* **Confirmed by docs/behavior:** Unlike Class A (`404`), a `500 InternalError` with *"Failed to initialize the trading server for account generation"* means MetaApi passed the initial server lookup and attempted to initialize a terminal/generator session for that server, but hit an internal/upstream initialization failure.
+* **Probable (unconfirmed root causes):**
+  1. **MetaApi backend/generator instance failure or broker anti-bot/rate/CAPTCHA/region friction** during automated demo account creation on Exness trial servers (`Exness-MT5Trial8`, `ExnessSC-MT5Trial2`, `ExnessKE-MT5Trial4`).
+  2. **Account-type/group or email/phone validation rejected downstream** after server lookup (MetaApi docs note that brokers can restrict demo account creation by `accountType` or limit demo accounts per `email`). *Note:* Because the error is an unmapped `500 InternalError` rather than `400 ValidationError`, a server/generator crash or upstream timeout/rejection during account creation is highly probable.
+
+#### Class C — HTTP 400 `ValidationError` (Resolved)
+* **Confirmed by docs:** Required fields on `POST /users/current/provisioning-profiles/:profileId/mt5-demo-accounts` include `balance`, `email`, `leverage`, `serverName`, `name`, `accountType`, and `phone` (plus `keywords` recommended for broker server search). Missing or malformed fields trigger `400`.
+
+#### Class D — HTTP 429 `TooManyRequestsError`
+* **Confirmed by docs & observed behavior:** MetaApi enforces rate limiting on provisioning/account endpoints, and your observed `10 requests / 10 minutes` window with `recommendedRetryTime` confirms strict throttling. Retrying immediately on `429` or `500` compounds rate limits and causes slow/timed-out requests.
+
+---
+
+### B. Exact API Calls & Programmatic Profile Management
+
+#### 1. Create MT5 Demo Account (using `default` profile or your profile ID)
+Per MetaApi’s docs, passing `default` as `:profileId` creates the account based on the provided `serverName` only, whereas passing your profile ID (`79260000-abb0-4213-b8ec-dfe37b966289`) uses that provisioning profile.
+
+```http
+POST https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai/users/current/provisioning-profiles/default/mt5-demo-accounts
+Content-Type: application/json
+auth-token: <YOUR_METAAPI_JWT>
+transaction-id: <32_CHAR_HEX_NO_DASHES>
+```
+
+```json
+{
+  "balance": 10000,
+  "email": "trader.demo@example.com",
+  "leverage": 100,
+  "serverName": "Exness-MT5Trial8",
+  "name": "Demo Trader",
+  "accountType": "Standard",
+  "phone": "+12025550123",
+  "keywords": ["Exness"]
+}
+```
+
+**Important `transaction-id` rule from docs:** Generate a fresh 32-character transaction ID per new request, and **reuse the exact same `transaction-id`** if the API returns `202 Accepted` while polling completion.
+
+#### 2. Finding the Exact `accountType` Value
+MetaApi docs specify that available `accountType` values come from the **MT5 desktop terminal or MT5 mobile app** (the account-type/group label shown when opening a demo account for that broker server), not guessed slugs. **Unverified:** Whether MetaApi’s internal `/groups/{accountType}` path requires the exact string displayed in the broker’s MT5 "Open an Account" dialog vs. a normalized group name is **not explicitly documented** in the public provisioning reference.
+
+#### 3. Programmatic Provisioning Profile & `servers.dat` Endpoints
+MetaApi provides REST endpoints (and SDK methods such as `uploadFile('servers.dat', ...)` in Java/Python SDKs) to create profiles and upload `servers.dat`:
+
+* **List provisioning profiles:**
+  ```http
+  GET https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai/users/current/provisioning-profiles
+  auth-token: <YOUR_METAAPI_JWT>
+  ```
+* **Read a specific provisioning profile (checks `status` and metadata, not a full server dump):**
+  ```http
+  GET https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai/users/current/provisioning-profiles/79260000-abb0-4213-b8ec-dfe37b966289
+  auth-token: <YOUR_METAAPI_JWT>
+  ```
+* **Create a provisioning profile:**
+  ```http
+  POST https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai/users/current/provisioning-profiles
+  Content-Type: application/json
+  auth-token: <YOUR_METAAPI_JWT>
+
+  {
+    "name": "MT5 Demo Profile",
+    "version": 5,
+    "brokerTimezone": "EET",
+    "brokerDSTSwitchTimezone": "EET"
+  }
+  ```
+
+* **Upload / replace `servers.dat` programmatically:**
+  ```http
+  PUT https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai/users/current/provisioning-profiles/79260000-abb0-4213-b8ec-dfe37b966289/servers.dat
+  Content-Type: application/octet-stream
+  auth-token: <YOUR_METAAPI_JWT>
+
+  <BINARY_SERVERS_DAT_BYTES>
+  ```
+
+*(Note: I could not verify a documented REST endpoint that enumerates/lists individual server entries stored inside an existing `servers.dat` blob once uploaded; `GET /known-mt-servers/5/search?query=...` searches MetaApi’s known servers catalog).*
+
+---
+
+### C. Ordered Execution & Stop-Retrying Playbook
+
+To avoid burning your **10 requests / 10 minutes** quota, follow this strict sequence:
+
+1. **Pre-flight check (0 demo quota cost):** Call `GET /known-mt-servers/5/search?query=<broker>` and inspect the exact `accountType` label in a real MT5 client connected to that broker’s `servers.dat`.
+2. **Test 1 — Single request with `profileId=default`:** Send **1** `POST .../provisioning-profiles/default/mt5-demo-accounts` using the exact `accountType` label from MT5 and a unique email/phone.
+3. **If you get `404 NotFoundError` ("Matching available trading server ... not found"):**
+   * **Meaning:** That server/group is not available for automated demo creation on MetaApi.
+   * **Stop rule:** **Do NOT retry** variations (`raw`, `raw_spread`, `ECN`, or switching `default` vs. your profile ID) in a loop—you already reproduced `404` across both `default` and your profile ID and multiple `accountType` strings. Try **at most 1** alternative server from `/known-mt-servers/5/search` for that broker. If it still returns `404`, switch brokers or move to Section E.
+4. **If you get `500 InternalError` ("Failed to initialize the trading server for account generation"):**
+   * **Meaning:** Server lookup passed, but MetaApi’s account-generation initialization failed on the backend/broker side.
+   * **Stop rule:** **Do NOT retry more than once** after a 60–120s wait. If a second attempt on a fresh `transaction-id` also returns `500`, it is a provider/broker-side initialization failure—**stop burning quota**, log the `traceId`, and test one other trial server from that broker once before abandoning `mt5-demo-accounts` for that broker.
+5. **If you get `429 TooManyRequestsError`:**
+   * **Meaning:** Rate limit (`10 / 10 min`) hit.
+   * **Stop rule:** **Halt all demo-creation calls immediately** until `recommendedRetryTime` (or at least 10 minutes).
+6. **If you get `202 Accepted`:**
+   * **Meaning:** Asynchronous generation started.
+   * **Action:** Poll using the **exact same `transaction-id`** as documented rather than sending new transactions.
+
+---
+
+### D. Confirmed vs. Unverified Broker / Server Support for Demo Generation
+
+* **Explicitly documented example in MetaApi docs:** `ICMarketsSC-Demo` (`keywords: ["Raw Trading Ltd"]`) appears in the `Create MT5 demo account` documentation example, **but** your live test returned `404 NotFoundError`, and MetaApi explicitly warns that *not all brokers allow creating demo accounts this way* and broker policies/availability can change.
+* **Known NOT working in your current environment:**
+  * `ICMarketsSC-Demo`, `ICMarketsSC-MT5`, `MetaQuotes-Demo` → `404 NotFoundError` (not available for demo generation).
+  * `Exness-MT5Trial8`, `ExnessSC-MT5Trial2`, `ExnessKE-MT5Trial4` → `500 InternalError` (passes lookup, fails server initialization for generation).
+* **Unverified 2026 allowlist:** MetaApi does **not** publish a public, guaranteed live allowlist of brokers currently passing demo generation in 2026; you must verify each server empirically with the 1-shot test above, or ask MetaApi support directly via chat which MT5 demo servers currently have working account generators.
+
+---
+
+### E. Viable Alternatives When MetaApi Demo Generation Fails
+
+Because your hard requirement is **a real MT5 login/password/investor-password/server that works in the MT5 terminal AND streams/captures opened + closed trades**:
+
+1. **Pre-provisioned Demo Account Pool + MetaApi Streaming/Sync (Fastest Unblocker for a 1-Page Demo)**
+   * Instead of relying on MetaApi’s `POST .../mt5-demo-accounts` generator endpoint, maintain a pre-created pool of real MT5 demo accounts (created manually via MT5 terminal or a broker portal/sandbox), assign an unused credential set (`login`, `password`, `investorPassword`, `server`) on request, and register/deploy it into MetaApi via `POST /users/current/accounts` + `deploy` to stream/capture opened and closed trades.
+   * **Trade-offs:** **Real MT5 login** (100% compatible with MT5 terminal and MetaApi trade streaming); no extra broker KYC if using standard demo accounts; requires pool replenishment/recycling logic and MetaApi account/slot billing.
+
+2. **Broker-Side Demo API / Partner Portal (If Partnering With One Broker)**
+   * Some brokers/white-labels expose partner/CRM endpoints to create demo accounts programmatically, after which you register the resulting `login` + `password` in MetaApi to capture trades.
+   * **Trade-offs:** **Real MT5 login**; often requires a broker partner/IB/white-label agreement, KYC/compliance review, and ties your app to that single broker.
+
+3. **Direct MT5 Manager API (or MetaApi MT Manager API)**
+   * Uses a MetaTrader 5 Manager account (`managerApi` profile / C++ or REST manager interface) to create/manage accounts directly on an MT5 server. MetaApi lists its MT Manager API at **$125/MT server/month** (intended for brokers or partners granted manager access).
+   * **Trade-offs:** **Real MT5 login** with full administrative control, **but** retail traders/independent devs almost never get MT5 Manager credentials on public retail brokers—this only works if you have a broker/white-label/prop-server relationship with manager rights.
+
+4. **Custom MQL5 EA Bridge or Alternative MT5 Cloud/Bridge APIs**
+   * A custom MQL5 EA on a terminal/VPS or alternative MT5 API providers can stream trade events, **but** a standard retail EA cannot open arbitrary new MT5 demo accounts on behalf of users without a terminal/broker flow, and running per-user terminals scales poorly.
+
+---
+
+### Citations & Verification Notes
+* MetaApi `Create MT5 demo account` docs: `[https://metaapi.cloud/docs/provisioning/api/generateAccount/createMT5DemoAccount/](https://metaapi.cloud/docs/provisioning/api/generateAccount/createMT5DemoAccount/)`
+* MetaApi `Get known trading servers` docs: `[https://metaapi.cloud/docs/provisioning/api/mtServers/getKnownTradingServers/](https://metaapi.cloud/docs/provisioning/api/mtServers/getKnownTradingServers/)`
+* MetaApi `Upload files to provisioning profile` docs: `[https://metaapi.cloud/docs/provisioning/api/provisioningProfile/uploadFilesToProvisioningProfile/](https://metaapi.cloud/docs/provisioning/api/provisioningProfile/uploadFilesToProvisioningProfile/)`
+* MetaApi `ProvisioningProfile` model docs: `[https://metaapi.cloud/docs/provisioning/models/provisioningProfile/](https://metaapi.cloud/docs/provisioning/models/provisioningProfile/)`
+* MetaApi `Create new provisioning profile` docs: `[https://metaapi.cloud/docs/provisioning/api/provisioningProfile/createNewProvisioningProfile/](https://metaapi.cloud/docs/provisioning/api/provisioningProfile/createNewProvisioningProfile/)`
+* MetaApi `Create account` & `Excessive errors` docs: `[https://metaapi.cloud/docs/provisioning/api/account/createAccount/](https://metaapi.cloud/docs/provisioning/api/account/createAccount/)` and `[https://metaapi.cloud/docs/provisioning/excessiveErrors/](https://metaapi.cloud/docs/provisioning/excessiveErrors/)`
+* MetaApi pricing & `MT Manager API` docs: `[https://metaapi.cloud/](https://metaapi.cloud/)` and `[https://metaapi.cloud/docs/manager/](https://metaapi.cloud/docs/manager/)`
+* MetaApi Python SDK provisioning docs (`managingAccounts.rst`): `[https://github.com/metaapi/metaapi-python-sdk/blob/master/docs/metaApi/managingAccounts.rst](https://github.com/metaapi/metaapi-python-sdk/blob/master/docs/metaApi/managingAccounts.rst)`
+* **Could not verify:** Whether MetaApi’s internal `/groups/{accountType}` lookup expects raw MT5 UI group labels vs. normalized slugs, an endpoint to list individual servers parsed out of an uploaded `servers.dat` file, or a current 2026 list of brokers passing `mt5-demo-accounts` generation.

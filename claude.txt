@@ -1,0 +1,62 @@
+if your attempts didn't work, try this:
+
+Work through these in order. Move to the next step only when the stop rule for the current one says so. Keep every step behind one function, `provisionDemo(tier, email, name)`, and make the order configurable in env (`PROVISION_ORDER=metaapi,deriv,pool`). Everything else in the doc stays as written (token links, trades page, admin grid, extras).
+
+**Step 1: MetaApi generation (try first)**
+
+- `POST https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai/users/current/provisioning-profiles/default/mt5-demo-accounts`
+- Headers: `auth-token`, `transaction-id` (32 hex), `Content-Type: application/json`
+- Body: `balance, email, leverage, serverName, name, accountType, phone, keywords`
+- Create the `transaction-id` once per attempt and save it. On a timeout, a 202, or code 0, re-POST with the same ID. Never create a new ID for a retry. Use a client timeout of 180s or more.
+- `accountType` must match the broker's demo dialog in the MT5 terminal exactly. Keep it and the server list in config.
+- Limit: 10 requests per 10 minutes. Make at most one attempt per server per 10 minutes, with no loops. On 429, wait for `recommendedRetryTime`.
+- Try these servers in order, one attempt each: `ICMarketsSC-Demo` (keywords `["Raw Trading Ltd"]`), `Exness-MT5Trial8`.
+- Stop rule (my inference): a server that returns 404 "Matching available trading server" twice, or 500 "Failed to initialize" twice (10 minutes apart, same-ID retries), gets flagged `generation_disabled` in the DB. Don't call it again. Move to step 2.
+- Log every attempt with the status, error id, trace id and server, so the logs can go to MetaApi support (trace ids so far: `b58541688b9142cda3a2abb1a86b8586`, `d2a3d37adfc34b52b5a6157721196932`).
+
+**Step 2: Deriv MT5 API (spike, unverified)**
+
+- Deriv's developer API lists an "MT5: New Account" call that creates a demo or real MT5 account, with an admin-scope token (https://developers.deriv.com/docs/mt5).
+- Unverified: whether the balance can be set per tier, the account limits, and whether the terms allow use for a third party's demo.
+- Build a small isolated spike first: request one demo, then log into it in a real MT5 terminal. If the balance can't be set to the tiers, or the terminal login fails, mark this step failed and move on. If it works, wrap it in `provisionViaDeriv()` and attach the result to MetaApi like any other account.
+
+**Step 3: Pool of ready-made demos (last resort only)**
+
+Use this only when steps 1 and 2 both fail. Mongo `demoPool`: `{ tier, login, password, investorPassword, server, status: 'available'|'assigned', assignedEmail, assignedAt }`
+
+```js
+const doc = await DemoPool.findOneAndUpdate(
+  { tier, status: 'available' },
+  { $set: { status: 'assigned', assignedEmail: email, assignedAt: new Date() } },
+  { new: true }
+);
+if (!doc) throw new Error('POOL_EMPTY_' + tier);
+```
+
+- `scripts/seedPool.js` reads `pool.json`. These are demos made by hand in MT5 (File → Open an Account), 3 or more per tier, created the day before the client test and each with a different email.
+- `GET /api/admin/pool` returns the available count per tier.
+
+**For all three steps**
+
+- Record `source: 'generated' | 'deriv' | 'pool'` on every account in the DB. Show it in the admin grid. Never describe a pool account as generated in any user-facing text.
+- Whatever the source, attach the account to MetaApi for trade capture:
+
+```js
+const account = await api.metatraderAccountApi.createAccount({
+  name: `demo-${login}`, type: 'cloud', login: String(login),
+  password: investorPassword, server, platform: 'mt5',
+  application: 'MetaApi', magic: 123456,
+});
+await account.deploy();
+await account.waitConnected();
+const connection = account.getStreamingConnection();
+await connection.connect();
+await connection.waitSynchronized();
+connection.addSynchronizationListener({ /* onDealAdded, position events */ });
+```
+
+- Check the listener method names against the current `metaapi.cloud-sdk` streaming docs before coding them.
+- Never retry authentication errors on MetaApi in a loop, because failed account adds can be charged.
+- Hide failures from the user. If all three steps fail, show: "We couldn't issue your account, try again shortly."
+
+**Before demo day:** test the full flow once with a real MT5 terminal (log in, open a trade, close it, confirm it appears on the trades page).
